@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>YouTube Downloader</title>
+
+    <link
+        rel="stylesheet"
+        href="{{ url_for('static', filename='style.css') }}"
+    >
+</head>
+
+<body>
+
+<div class="background-glow glow-one"></div>
+<div class="background-glow glow-two"></div>
+
+<main class="container">
+
+    <!-- HERO -->
+
+    <section class="hero">
+
+        <div class="badge">
+            <span class="badge-dot"></span>
+            LOCAL • VIDEO + AUDIO
+        </div>
+
+        <h1>
+            YouTube
+            <span>Downloader</span>
+        </h1>
+
+        <p>
+            Download individual videos or selected playlist ranges
+            in your preferred quality.
+        </p>
+
+    </section>
+
+
+    <!-- MAIN CARD -->
+
+    <section class="card main-card">
+
+        <div class="section-heading">
+
+            <div class="section-icon">
+                ↓
+            </div>
+
+            <div>
+                <h2>Download</h2>
+                <p>Paste a YouTube video or playlist URL.</p>
+            </div>
+
+        </div>
+
+
+        <!-- URL -->
+
+        <div class="field">
+
+            <label for="url">
+                YouTube URL
+            </label>
+
+            <div class="url-row">
+
+                <div class="input-wrapper">
+
+                    <span class="input-icon">
+                        🔗
+                    </span>
+
+                    <input
+                        id="url"
+                        type="url"
+                        placeholder="https://www.youtube.com/watch?v=..."
+                        autocomplete="off"
+                    >
+
+                </div>
+
+                <button
+                    id="loadBtn"
+                    class="load-btn"
+                    onclick="loadInfo()"
+                >
+                    <span>Load</span>
+                    <span class="arrow">→</span>
+                </button>
+
+            </div>
+
+        </div>
+
+
+        <!-- VIDEO INFO -->
+
+        <div
+            id="info"
+            class="info hidden"
+        >
+
+            <div class="info-main">
+
+                <div class="info-label">
+                    TITLE
+                </div>
+
+                <div
+                    id="title"
+                    class="info-title"
+                >
+                    -
+                </div>
+
+            </div>
+
+
+            <div class="info-stat">
+
+                <div class="info-label">
+                    VIDEOS
+                </div>
+
+                <strong id="total">
+                    0
+                </strong>
+
+            </div>
+
+        </div>
+
+
+        <!-- SETTINGS -->
+
+        <div
+            id="settings"
+            class="settings hidden"
+        >
+
+            <div class="settings-title">
+                Download settings
+            </div>
+
+
+            <!-- PLAYLIST RANGE -->
+
+            <div
+                id="rangeFields"
+                class="range-section"
+            >
+
+                <div class="grid">
+
+                    <div class="field">
+
+                        <label for="start">
+                            Start video
+                        </label>
+
+                        <input
+                            id="start"
+                            type="number"
+                            min="1"
+                            value="1"
+                        >
+
+                    </div>
+
+
+                    <div class="field">
+
+                        <label for="end">
+                            End video
+                        </label>
+
+                        <input
+                            id="end"
+                            type="number"
+                            min="1"
+                            value="1"
+                        >
+
+                    </div>
+
+                </div>
+
+            </div>
+
+
+            <!-- QUALITY -->
+
+            <div class="field quality-field">
+
+                <label for="quality">
+                    Video quality
+                </label>
+
+                <div class="select-wrapper">
+
+                    <select id="quality">
+
+                        <option value="2160">
+                            2160p • 4K
+                        </option>
+
+                        <option value="1440">
+                            1440p • 2K
+                        </option>
+
+                        <option
+                            value="1080"
+                            selected
+                        >
+                            1080p • Full HD
+                        </option>
+
+                        <option value="720">
+                            720p • HD
+                        </option>
+
+                        <option value="480">
+                            480p
+                        </option>
+
+                        <option value="360">
+                            360p
+                        </option>
+
+                        <option value="best">
+                            Best available
+                        </option>
+
+                    </select>
+
+                    <span class="select-arrow">
+                        ▼
+                    </span>
+
+                </div>
+
+            </div>
+
+
+            <!-- AUDIO INFO -->
+
+            <div class="media-info">
+
+                <div class="media-check">
+                    ✓
+                </div>
+
+                <div class="media-content">
+
+                    <strong>
+                        Video + Audio
+                    </strong>
+
+                    <span>
+                        Best available audio will be merged
+                        with the selected video quality.
+                    </span>
+
+                </div>
+
+                <div class="mp4-badge">
+                    MP4
+                </div>
+
+            </div>
+
+
+            <!-- DOWNLOAD BUTTON -->
+
+            <button
+                id="downloadBtn"
+                class="download-btn"
+                onclick="startDownload()"
+            >
+
+                <span class="download-icon">
+                    ↓
+                </span>
+
+                <span>
+                    Download Videos
+                </span>
+
+            </button>
+
+        </div>
+
+    </section>
+
+
+    <!-- PROGRESS -->
+
+    <section
+        id="progressCard"
+        class="card progress-card hidden"
+    >
+
+        <div class="progress-top">
+
+            <div>
+
+                <div class="progress-label">
+                    DOWNLOAD PROGRESS
+                </div>
+
+                <h2>
+                    Downloading
+                </h2>
+
+            </div>
+
+            <div
+                id="percent"
+                class="percentage"
+            >
+                0%
+            </div>
+
+        </div>
+
+
+        <!-- CURRENT VIDEO -->
+
+        <div class="current-video">
+
+            <div class="video-icon">
+                ▶
+            </div>
+
+            <div class="current-info">
+
+                <span>
+                    CURRENT VIDEO
+                </span>
+
+                <strong
+                    id="currentTitle"
+                >
+                    Preparing...
+                </strong>
+
+            </div>
+
+        </div>
+
+
+        <!-- PROGRESS -->
+
+        <div class="progress-wrapper">
+
+            <div class="progress-track">
+
+                <div
+                    id="progress"
+                    class="progress-fill"
+                ></div>
+
+            </div>
+
+        </div>
+
+
+        <div class="progress-bottom">
+
+            <span id="count">
+                0 / 0 videos
+            </span>
+
+            <span>
+                Video + Audio
+            </span>
+
+        </div>
+
+
+        <!-- CANCEL -->
+
+        <button
+            id="cancelBtn"
+            class="cancel-btn"
+            onclick="cancelDownload()"
+        >
+            <span>×</span>
+            Cancel download
+        </button>
+
+    </section>
+
+
+    <!-- SUCCESS -->
+
+    <section
+        id="successCard"
+        class="card success-card hidden"
+    >
+
+        <div class="success-icon">
+            ✓
+        </div>
+
+        <div class="success-content">
+
+            <div class="success-label">
+                COMPLETED
+            </div>
+
+            <h2>
+                Download complete
+            </h2>
+
+            <p>
+                Your selected videos have been downloaded
+                with audio and packed into a ZIP file.
+            </p>
+
+        </div>
+
+        <button
+            class="zip-btn"
+            onclick="downloadZip()"
+        >
+
+            <span>
+                ↓
+            </span>
+
+            Download ZIP
+
+        </button>
+
+    </section>
+
+
+    <!-- CANCELLED -->
+
+    <section
+        id="cancelledCard"
+        class="card cancelled-card hidden"
+    >
+
+        <div class="cancelled-icon">
+            ×
+        </div>
+
+        <div>
+
+            <div class="cancelled-label">
+                CANCELLED
+            </div>
+
+            <h2>
+                Download cancelled
+            </h2>
+
+            <p>
+                The download was stopped and temporary files
+                were deleted.
+            </p>
+
+        </div>
+
+    </section>
+
+
+    <!-- ERROR -->
+
+    <div
+        id="error"
+        class="error hidden"
+    >
+
+        <span class="error-icon">
+            !
+        </span>
+
+        <span id="errorMessage">
+            Something went wrong.
+        </span>
+
+    </div>
+
+
+    <!-- FOOTER -->
+
+    <footer>
+        <span>LOCAL</span>
+        <span>•</span>
+        <span>NO DATABASE</span>
+        <span>•</span>
+        <span>VIDEO + AUDIO</span>
+    </footer>
+
+</main>
+
+
+<script
+    src="{{ url_for('static', filename='script.js') }}"
+></script>
+
+</body>
+
+</html>
