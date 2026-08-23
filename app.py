@@ -3,25 +3,43 @@ from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
 import os
-import re
-import shutil
-import threading
 import uuid
+import threading
 import zipfile
+import shutil
+import re
 import logging
-import time
 
+
+# ============================================================
+# APP
+# ============================================================
 
 app = Flask(__name__)
+
 
 # ============================================================
 # DIRECTORIES
 # ============================================================
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
 
-os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+DOWNLOADS_DIR = os.path.join(
+    BASE_DIR,
+    "downloads"
+)
+
+os.makedirs(DOWNLOADS_DIR, exist_ok=True)
+
+
+# ============================================================
+# LOGGING
+# ============================================================
+
+# Disable Flask request logging.
+# The browser polls /api/status repeatedly, so otherwise
+# the terminal gets spammed every second.
+logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
 
 # ============================================================
@@ -29,212 +47,8 @@ os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 # ============================================================
 
 jobs = {}
+
 jobs_lock = threading.Lock()
-
-
-# ============================================================
-# LOGGING
-# ============================================================
-
-# Disable Flask request logs.
-# This prevents:
-# GET /api/status/... every second
-# from filling the terminal.
-
-logging.getLogger("werkzeug").setLevel(logging.ERROR)
-
-
-# ============================================================
-# HELPERS
-# ============================================================
-
-def clean_filename(name):
-    """
-    Make a safe filename for macOS/Windows/Linux.
-    """
-    name = str(name or "video")
-
-    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)
-    name = re.sub(r"\s+", " ", name)
-    name = name.strip(" .")
-
-    if not name:
-        name = "video"
-
-    return name[:180]
-
-
-def create_job():
-    job_id = uuid.uuid4().hex[:8]
-
-    job_dir = os.path.join(DOWNLOAD_DIR, job_id)
-
-    os.makedirs(job_dir, exist_ok=True)
-
-    job = {
-        "id": job_id,
-        "status": "starting",
-        "percentage": 0,
-        "current": 0,
-        "total": 0,
-        "currentTitle": "Preparing...",
-        "error": None,
-        "cancel_requested": False,
-        "folder": job_dir,
-        "zip": None,
-        "lock": threading.Lock(),
-    }
-
-    with jobs_lock:
-        jobs[job_id] = job
-
-    return job
-
-
-def get_job(job_id):
-    with jobs_lock:
-        return jobs.get(job_id)
-
-
-def cleanup_job_files(job):
-    """
-    Completely remove downloaded/temporary files for a job.
-    """
-    folder = job.get("folder")
-
-    if folder and os.path.exists(folder):
-        try:
-            shutil.rmtree(folder, ignore_errors=True)
-        except Exception:
-            pass
-
-    zip_path = job.get("zip")
-
-    if zip_path and os.path.exists(zip_path):
-        try:
-            os.remove(zip_path)
-        except Exception:
-            pass
-
-
-def is_cancelled(job):
-    with job["lock"]:
-        return job["cancel_requested"]
-
-
-def set_job(job, **values):
-    with job["lock"]:
-        job.update(values)
-
-
-# ============================================================
-# YT-DLP OPTIONS
-# ============================================================
-
-def base_ydl_options(job):
-    """
-    Common yt-dlp configuration.
-
-    No artificial rate limit.
-    No sleep.
-    No playlist delay.
-    """
-
-    return {
-        "quiet": True,
-        "no_warnings": True,
-
-        # Do not slow downloads.
-        "ratelimit": None,
-
-        # Faster network behavior.
-        "concurrent_fragment_downloads": 8,
-
-        # Retry temporary network failures.
-        "retries": 5,
-        "fragment_retries": 5,
-
-        # Continue downloading if a fragment temporarily fails.
-        "skip_unavailable_fragments": True,
-
-        # Write directly into job folder.
-        "paths": {
-            "home": job["folder"],
-            "temp": job["folder"],
-        },
-
-        # Avoid .part files being mistaken for finished files.
-        "nopart": False,
-
-        # Keep filenames safe.
-        "restrictfilenames": False,
-
-        # Progress callback.
-        "progress_hooks": [
-            lambda data: progress_hook(job, data)
-        ],
-    }
-
-
-# ============================================================
-# PROGRESS
-# ============================================================
-
-def progress_hook(job, data):
-    """
-    Called by yt-dlp during download.
-    """
-
-    if is_cancelled(job):
-        raise DownloadCancelled()
-
-    status = data.get("status")
-
-    if status == "downloading":
-
-        downloaded = data.get("downloaded_bytes") or 0
-        total = (
-            data.get("total_bytes")
-            or data.get("total_bytes_estimate")
-            or 0
-        )
-
-        if total:
-            video_percent = (downloaded / total) * 100
-        else:
-            video_percent = 0
-
-        current_index = job.get("current", 0)
-        total_videos = job.get("total", 1)
-
-        # Overall playlist progress.
-        overall = (
-            ((current_index - 1) + video_percent / 100)
-            / max(total_videos, 1)
-        ) * 100
-
-        set_job(
-            job,
-            percentage=max(0, min(100, round(overall, 1))),
-            currentTitle=data.get("info_dict", {}).get(
-                "title",
-                job.get("currentTitle", "Downloading...")
-            ),
-        )
-
-    elif status == "finished":
-
-        current_index = job.get("current", 0)
-        total_videos = job.get("total", 1)
-
-        overall = (
-            current_index / max(total_videos, 1)
-        ) * 100
-
-        set_job(
-            job,
-            percentage=max(0, min(100, round(overall, 1)))
-        )
 
 
 # ============================================================
@@ -246,286 +60,754 @@ class DownloadCancelled(Exception):
 
 
 # ============================================================
-# FORMAT
+# SAFE FILE NAME
 # ============================================================
 
-def get_format(quality):
-    """
-    Select video + audio without imposing a download speed limit.
-    """
+def safe_filename(name):
 
-    if quality == "best":
-        return (
-            "bestvideo+bestaudio/"
-            "best"
+    if not name:
+        return "video"
+
+    name = re.sub(
+        r'[\\/:*?"<>|]',
+        "_",
+        name
+    )
+
+    name = re.sub(
+        r"\s+",
+        " ",
+        name
+    )
+
+    name = name.strip()
+
+    return name[:200] if name else "video"
+
+
+# ============================================================
+# YT-DLP COMMON OPTIONS
+# ============================================================
+
+def base_ydl_options():
+
+    return {
+        # Keep terminal clean
+        "quiet": True,
+        "no_warnings": True,
+
+        # Retry
+        "retries": 10,
+        "fragment_retries": 10,
+
+        # Continue partial downloads
+        "continuedl": True,
+
+        # Network timeout
+        "socket_timeout": 30,
+
+        # Faster downloading
+        "concurrent_fragment_downloads": 8,
+
+        # Do not overwrite finished files
+        "overwrites": False,
+
+        # Use Deno if available for YouTube JS challenges
+        "js_runtimes": {
+            "deno": {}
+        },
+    }
+
+
+# ============================================================
+# CHECK PLAYLIST
+# ============================================================
+
+def is_playlist_url(url):
+
+    return "list=" in url
+
+
+# ============================================================
+# GET YOUTUBE INFORMATION
+# ============================================================
+
+def get_youtube_info(url):
+
+    options = base_ydl_options()
+
+    options.update({
+        "skip_download": True,
+        "extract_flat": True,
+        "noplaylist": not is_playlist_url(url),
+    })
+
+    with YoutubeDL(options) as ydl:
+
+        info = ydl.extract_info(
+            url,
+            download=False
         )
 
-    try:
-        height = int(quality)
-    except (ValueError, TypeError):
-        height = 1080
+    # --------------------------------------------------------
+    # SINGLE VIDEO
+    # --------------------------------------------------------
 
-    return (
-        f"bestvideo[height<={height}]+bestaudio/"
-        f"best[height<={height}]"
+    if info.get("_type") != "playlist":
+
+        title = info.get(
+            "title",
+            "YouTube Video"
+        )
+
+        return {
+            "type": "video",
+            "title": title,
+            "total": 1,
+            "videos": [
+                {
+                    "index": 1,
+                    "title": title,
+                    "url": url
+                }
+            ]
+        }
+
+    # --------------------------------------------------------
+    # PLAYLIST
+    # --------------------------------------------------------
+
+    videos = []
+
+    entries = info.get(
+        "entries",
+        []
     )
+
+    for index, entry in enumerate(
+        entries,
+        start=1
+    ):
+
+        if not entry:
+            continue
+
+        video_url = entry.get(
+            "webpage_url"
+        )
+
+        if not video_url:
+
+            video_id = entry.get("id")
+
+            if video_id:
+
+                video_url = (
+                    "https://www.youtube.com/watch?v="
+                    + video_id
+                )
+
+        if not video_url:
+            continue
+
+        videos.append({
+            "index": index,
+            "title": entry.get(
+                "title",
+                f"Video {index}"
+            ),
+            "url": video_url
+        })
+
+    return {
+        "type": "playlist",
+        "title": info.get(
+            "title",
+            "YouTube Playlist"
+        ),
+        "total": len(videos),
+        "videos": videos
+    }
+
+
+# ============================================================
+# UPDATE JOB
+# ============================================================
+
+def update_job(job_id, **values):
+
+    with jobs_lock:
+
+        job = jobs.get(job_id)
+
+        if job:
+
+            job.update(values)
+
+
+# ============================================================
+# GET JOB
+# ============================================================
+
+def get_job(job_id):
+
+    with jobs_lock:
+
+        return jobs.get(job_id)
+
+
+# ============================================================
+# PROGRESS HOOK
+# ============================================================
+
+def make_progress_hook(job_id, video_number, total_videos):
+
+    def progress_hook(data):
+
+        job = get_job(job_id)
+
+        if not job:
+            raise DownloadCancelled()
+
+        # ----------------------------------------------------
+        # CANCELLATION CHECK
+        # ----------------------------------------------------
+
+        if job.get("cancel_requested"):
+
+            raise DownloadCancelled(
+                "Download cancelled by user."
+            )
+
+        # ----------------------------------------------------
+        # DOWNLOAD STATUS
+        # ----------------------------------------------------
+
+        status = data.get("status")
+
+        if status == "downloading":
+
+            downloaded = data.get(
+                "downloaded_bytes",
+                0
+            )
+
+            total_bytes = data.get(
+                "total_bytes"
+            ) or data.get(
+                "total_bytes_estimate"
+            )
+
+            if total_bytes:
+
+                video_percent = (
+                    downloaded /
+                    total_bytes
+                ) * 100
+
+                video_percent = max(
+                    0,
+                    min(
+                        100,
+                        video_percent
+                    )
+                )
+
+                # Overall percentage
+                overall = (
+                    (
+                        video_number - 1
+                    ) * 100
+                    + video_percent
+                ) / total_videos
+
+            else:
+
+                overall = (
+                    (video_number - 1)
+                    * 100
+                ) / total_videos
+
+            title = data.get(
+                "info_dict",
+                {}
+            ).get(
+                "title",
+                "Downloading..."
+            )
+
+            update_job(
+                job_id,
+                percentage=round(
+                    overall,
+                    1
+                ),
+                current=video_number,
+                total=total_videos,
+                currentTitle=title
+            )
+
+        elif status == "finished":
+
+            overall = (
+                video_number * 100
+            ) / total_videos
+
+            title = data.get(
+                "info_dict",
+                {}
+            ).get(
+                "title",
+                "Processing..."
+            )
+
+            update_job(
+                job_id,
+                percentage=round(
+                    overall,
+                    1
+                ),
+                current=video_number,
+                total=total_videos,
+                currentTitle=(
+                    "Processing: "
+                    + title
+                )
+            )
+
+    return progress_hook
+
+
+# ============================================================
+# POSTPROCESSOR HOOK
+# ============================================================
+
+def make_postprocessor_hook(job_id):
+
+    def postprocessor_hook(data):
+
+        job = get_job(job_id)
+
+        if not job:
+            raise DownloadCancelled()
+
+        if job.get("cancel_requested"):
+
+            raise DownloadCancelled(
+                "Download cancelled by user."
+            )
+
+    return postprocessor_hook
 
 
 # ============================================================
 # DOWNLOAD ONE VIDEO
 # ============================================================
 
-def download_one(job, url, quality, playlist_index=None):
-    """
-    Download one video.
-    """
+def download_video(
+    job_id,
+    video_url,
+    job_dir,
+    quality,
+    video_number,
+    total_videos
+):
 
-    if is_cancelled(job):
+    job = get_job(job_id)
+
+    if not job:
         raise DownloadCancelled()
 
-    options = base_ydl_options(job)
+    if job.get("cancel_requested"):
+        raise DownloadCancelled()
+
+    # --------------------------------------------------------
+    # FORMAT
+    # --------------------------------------------------------
+
+    if quality == "best":
+
+        format_selector = (
+            "bestvideo+bestaudio/best"
+        )
+
+    else:
+
+        try:
+            height = int(quality)
+        except ValueError:
+            height = 1080
+
+        format_selector = (
+            f"bestvideo[height<={height}]"
+            f"+bestaudio/"
+            f"best[height<={height}]/"
+            f"best"
+        )
+
+    # --------------------------------------------------------
+    # OUTPUT TEMPLATE
+    # --------------------------------------------------------
+
+    output_template = os.path.join(
+        job_dir,
+        "%(title)s.%(ext)s"
+    )
+
+    # --------------------------------------------------------
+    # YT-DLP OPTIONS
+    # --------------------------------------------------------
+
+    options = base_ydl_options()
 
     options.update({
-        "format": get_format(quality),
 
-        # Merge video + audio.
+        "format": format_selector,
+
+        "outtmpl": output_template,
+
+        # Merge video + audio
         "merge_output_format": "mp4",
 
-        # Output filename.
-        "outtmpl": os.path.join(
-            job["folder"],
-            "%(title)s.%(ext)s"
-        ),
+        # Hooks
+        "progress_hooks": [
+            make_progress_hook(
+                job_id,
+                video_number,
+                total_videos
+            )
+        ],
 
-        # Don't download subtitles/thumbnails/etc.
-        "writesubtitles": False,
-        "writeautomaticsub": False,
-        "writethumbnail": False,
-        "writeinfojson": False,
-        "writedescription": False,
-        "writeannotations": False,
+        "postprocessor_hooks": [
+            make_postprocessor_hook(
+                job_id
+            )
+        ],
 
-        # Keep playlist behavior controlled.
-        "noplaylist": True,
+        # Keep temporary files until yt-dlp
+        # has safely completed its operation.
+        "keepvideo": False,
 
-        # Don't overwrite an existing finished file.
-        "overwrites": False,
+        # Do not remove partial files ourselves.
+        "nopart": False,
+
+        # Faster fragments
+        "concurrent_fragment_downloads": 8,
+
+        # Better retry behavior
+        "retries": 10,
+        "fragment_retries": 10,
+
+        # Don't print progress to terminal
+        "quiet": True,
+        "no_warnings": True,
     })
 
+    # --------------------------------------------------------
+    # DOWNLOAD
+    # --------------------------------------------------------
+
     with YoutubeDL(options) as ydl:
-        ydl.download([url])
+
+        ydl.download([
+            video_url
+        ])
+
+
+# ============================================================
+# CREATE ZIP
+# ============================================================
+
+def create_zip(job_id, job_dir):
+
+    zip_path = os.path.join(
+        DOWNLOADS_DIR,
+        f"youtube-videos-{job_id}.zip"
+    )
+
+    # Remove old ZIP if somehow present
+    if os.path.exists(zip_path):
+
+        try:
+            os.remove(zip_path)
+        except OSError:
+            pass
+
+    with zipfile.ZipFile(
+        zip_path,
+        "w",
+        zipfile.ZIP_DEFLATED
+    ) as zip_file:
+
+        for root, dirs, files in os.walk(
+            job_dir
+        ):
+
+            for filename in files:
+
+                # Ignore temporary files
+                if filename.endswith(".part"):
+                    continue
+
+                if filename.endswith(".ytdl"):
+                    continue
+
+                file_path = os.path.join(
+                    root,
+                    filename
+                )
+
+                arcname = os.path.relpath(
+                    file_path,
+                    job_dir
+                )
+
+                zip_file.write(
+                    file_path,
+                    arcname
+                )
+
+    return zip_path
+
+
+# ============================================================
+# CLEAN JOB DIRECTORY
+# ============================================================
+
+def delete_job_directory(job_dir):
+
+    if not job_dir:
+        return
+
+    if not os.path.exists(job_dir):
+        return
+
+    try:
+
+        shutil.rmtree(
+            job_dir,
+            ignore_errors=True
+        )
+
+    except Exception:
+        pass
 
 
 # ============================================================
 # DOWNLOAD WORKER
 # ============================================================
 
-def download_worker(job, url, start, end, quality, source_type):
-    """
-    Background download worker.
-    """
+def download_worker(
+    job_id,
+    videos,
+    quality
+):
+
+    job = get_job(job_id)
+
+    if not job:
+        return
+
+    job_dir = job["job_dir"]
 
     try:
-        set_job(
-            job,
-            status="downloading",
-            current=0,
-            percentage=0,
-            error=None
-        )
 
         # ----------------------------------------------------
-        # VIDEO
+        # DOWNLOAD EACH VIDEO
         # ----------------------------------------------------
 
-        if source_type == "video":
+        total_videos = len(videos)
 
-            set_job(
-                job,
-                total=1,
-                current=1,
-                currentTitle="Preparing video..."
-            )
+        for position, video in enumerate(
+            videos,
+            start=1
+        ):
 
-            download_one(
-                job,
-                url,
-                quality
-            )
+            # -----------------------------------------------
+            # CHECK CANCELLATION BEFORE VIDEO
+            # -----------------------------------------------
 
-        # ----------------------------------------------------
-        # PLAYLIST
-        # ----------------------------------------------------
+            job = get_job(job_id)
 
-        else:
+            if not job:
+                raise DownloadCancelled()
 
-            # Extract playlist entries.
-            info_options = {
-                "quiet": True,
-                "no_warnings": True,
-                "extract_flat": True,
-                "skip_download": True,
-            }
+            if job.get("cancel_requested"):
 
-            with YoutubeDL(info_options) as ydl:
-                info = ydl.extract_info(
-                    url,
-                    download=False
-                )
+                raise DownloadCancelled()
 
-            entries = info.get("entries") or []
-
-            # Select requested range.
-            selected = entries[start - 1:end]
-
-            if not selected:
-                raise Exception(
-                    "No videos found in the selected range."
-                )
-
-            set_job(
-                job,
-                total=len(selected)
-            )
-
-            for index, entry in enumerate(selected, start=1):
-
-                if is_cancelled(job):
-                    raise DownloadCancelled()
-
-                video_url = entry.get("url")
-
-                if not video_url:
-                    video_id = entry.get("id")
-
-                    if video_id:
-                        video_url = (
-                            f"https://www.youtube.com/watch?v={video_id}"
-                        )
-
-                if not video_url:
-                    continue
-
-                title = entry.get(
+            update_job(
+                job_id,
+                current=position,
+                total=total_videos,
+                currentTitle=video.get(
                     "title",
-                    f"Video {index}"
+                    f"Video {position}"
                 )
-
-                set_job(
-                    job,
-                    current=index,
-                    currentTitle=title,
-                    percentage=round(
-                        ((index - 1) / len(selected)) * 100,
-                        1
-                    )
-                )
-
-                download_one(
-                    job,
-                    video_url,
-                    quality,
-                    playlist_index=index
-                )
-
-                set_job(
-                    job,
-                    percentage=round(
-                        (index / len(selected)) * 100,
-                        1
-                    )
-                )
-
-        # ----------------------------------------------------
-        # CANCEL CHECK
-        # ----------------------------------------------------
-
-        if is_cancelled(job):
-            raise DownloadCancelled()
-
-        # ----------------------------------------------------
-        # ZIP
-        # ----------------------------------------------------
-
-        set_job(
-            job,
-            status="zipping",
-            currentTitle="Creating ZIP...",
-            percentage=99.5
-        )
-
-        zip_path = os.path.join(
-            DOWNLOAD_DIR,
-            f"youtube-videos-{job['id']}.zip"
-        )
-
-        files_added = 0
-
-        with zipfile.ZipFile(
-            zip_path,
-            "w",
-            compression=zipfile.ZIP_DEFLATED
-        ) as zip_file:
-
-            for root, _, files in os.walk(job["folder"]):
-
-                for filename in files:
-
-                    if filename.endswith(".part"):
-                        continue
-
-                    file_path = os.path.join(
-                        root,
-                        filename
-                    )
-
-                    arcname = os.path.relpath(
-                        file_path,
-                        job["folder"]
-                    )
-
-                    zip_file.write(
-                        file_path,
-                        arcname
-                    )
-
-                    files_added += 1
-
-        if files_added == 0:
-            raise Exception(
-                "Download finished but no video files were found."
             )
 
-        set_job(
-            job,
+            # -----------------------------------------------
+            # DOWNLOAD
+            # -----------------------------------------------
+
+            download_video(
+                job_id=job_id,
+                video_url=video["url"],
+                job_dir=job_dir,
+                quality=quality,
+                video_number=position,
+                total_videos=total_videos
+            )
+
+            # -----------------------------------------------
+            # CHECK AGAIN AFTER DOWNLOAD
+            # -----------------------------------------------
+
+            job = get_job(job_id)
+
+            if not job:
+                raise DownloadCancelled()
+
+            if job.get("cancel_requested"):
+
+                raise DownloadCancelled()
+
+        # ----------------------------------------------------
+        # CREATE ZIP
+        # ----------------------------------------------------
+
+        update_job(
+            job_id,
+            percentage=99,
+            current=total_videos,
+            total=total_videos,
+            currentTitle="Creating ZIP..."
+        )
+
+        zip_path = create_zip(
+            job_id,
+            job_dir
+        )
+
+        # ----------------------------------------------------
+        # COMPLETED
+        # ----------------------------------------------------
+
+        update_job(
+            job_id,
             status="completed",
             percentage=100,
-            current=job.get("total", 1),
+            current=total_videos,
+            total=total_videos,
             currentTitle="Download complete",
-            zip=zip_path
+            zip_path=zip_path
+        )
+
+        # ----------------------------------------------------
+        # DELETE TEMP JOB DIRECTORY
+        # ----------------------------------------------------
+
+        # Important:
+        # yt-dlp is completely finished before this happens.
+        delete_job_directory(
+            job_dir
         )
 
     except DownloadCancelled:
 
-        cleanup_job_files(job)
+        # ----------------------------------------------------
+        # CANCELLATION
+        # ----------------------------------------------------
 
-        set_job(
-            job,
+        update_job(
+            job_id,
             status="cancelled",
             percentage=0,
             currentTitle="Download cancelled"
         )
 
+        # ----------------------------------------------------
+        # NOW IT IS SAFE TO DELETE FILES
+        # ----------------------------------------------------
+
+        delete_job_directory(
+            job_dir
+        )
+
+        # Delete ZIP if one somehow exists
+        zip_path = os.path.join(
+            DOWNLOADS_DIR,
+            f"youtube-videos-{job_id}.zip"
+        )
+
+        if os.path.exists(zip_path):
+
+            try:
+                os.remove(zip_path)
+            except OSError:
+                pass
+
+    except DownloadError as error:
+
+        # ----------------------------------------------------
+        # YT-DLP ERROR
+        # ----------------------------------------------------
+
+        error_message = str(error)
+
+        update_job(
+            job_id,
+            status="error",
+            error=error_message,
+            currentTitle="Download failed"
+        )
+
+        # Clean only after yt-dlp has stopped
+        delete_job_directory(
+            job_dir
+        )
+
+        zip_path = os.path.join(
+            DOWNLOADS_DIR,
+            f"youtube-videos-{job_id}.zip"
+        )
+
+        if os.path.exists(zip_path):
+
+            try:
+                os.remove(zip_path)
+            except OSError:
+                pass
+
     except Exception as error:
 
-        cleanup_job_files(job)
+        # ----------------------------------------------------
+        # UNKNOWN ERROR
+        # ----------------------------------------------------
 
-        set_job(
-            job,
+        update_job(
+            job_id,
             status="error",
             error=str(error),
             currentTitle="Download failed"
         )
+
+        # Cleanup AFTER worker has stopped
+        delete_job_directory(
+            job_dir
+        )
+
+        zip_path = os.path.join(
+            DOWNLOADS_DIR,
+            f"youtube-videos-{job_id}.zip"
+        )
+
+        if os.path.exists(zip_path):
+
+            try:
+                os.remove(zip_path)
+            except OSError:
+                pass
 
 
 # ============================================================
@@ -534,286 +816,338 @@ def download_worker(job, url, start, end, quality, source_type):
 
 @app.route("/")
 def index():
-    return render_template("index.html")
+
+    return render_template(
+        "index.html"
+    )
 
 
 # ============================================================
-# INFO API
+# API: VIDEO / PLAYLIST INFO
 # ============================================================
 
-@app.route("/api/info", methods=["POST"])
+@app.route(
+    "/api/info",
+    methods=["POST"]
+)
 def api_info():
 
-    data = request.get_json(silent=True) or {}
-
-    url = str(data.get("url", "")).strip()
-
-    if not url:
-        return jsonify({
-            "error": "Paste a YouTube URL first."
-        }), 400
-
     try:
 
-        options = {
-            "quiet": True,
-            "no_warnings": True,
-            "extract_flat": True,
-            "skip_download": True,
-        }
+        data = request.get_json(
+            silent=True
+        ) or {}
 
-        # First determine whether it is a playlist.
-        with YoutubeDL(options) as ydl:
-            info = ydl.extract_info(
-                url,
-                download=False
-            )
+        url = data.get(
+            "url",
+            ""
+        ).strip()
 
-        entries = info.get("entries")
-
-        # ----------------------------------------------------
-        # PLAYLIST
-        # ----------------------------------------------------
-
-        if entries is not None:
-
-            entries = list(entries)
-
-            valid_entries = [
-                entry for entry in entries
-                if entry
-            ]
-
-            total = len(valid_entries)
-
-            title = info.get(
-                "title",
-                "YouTube Playlist"
-            )
+        if not url:
 
             return jsonify({
-                "type": "playlist",
-                "title": title,
-                "total": total
-            })
+                "error": "YouTube URL is required."
+            }), 400
 
-        # ----------------------------------------------------
-        # VIDEO
-        # ----------------------------------------------------
+        if (
+            "youtube.com" not in url
+            and "youtu.be" not in url
+        ):
 
-        title = info.get(
-            "title",
-            "YouTube Video"
+            return jsonify({
+                "error": "Please enter a valid YouTube URL."
+            }), 400
+
+        info = get_youtube_info(
+            url
         )
 
-        return jsonify({
-            "type": "video",
-            "title": title,
-            "total": 1
-        })
+        return jsonify(info)
 
     except Exception as error:
 
         return jsonify({
             "error": str(error)
-        }), 400
+        }), 500
 
 
 # ============================================================
-# START DOWNLOAD
+# API: START DOWNLOAD
 # ============================================================
 
-@app.route("/api/download", methods=["POST"])
+@app.route(
+    "/api/download",
+    methods=["POST"]
+)
 def api_download():
 
-    data = request.get_json(silent=True) or {}
-
-    url = str(data.get("url", "")).strip()
-    quality = str(data.get("quality", "1080"))
-
-    source_type = data.get(
-        "sourceType",
-        "playlist"
-    )
-
-    try:
-        start = int(data.get("start", 1))
-    except (ValueError, TypeError):
-        start = 1
-
-    try:
-        end = int(data.get("end", 1))
-    except (ValueError, TypeError):
-        end = 1
-
-    if not url:
-        return jsonify({
-            "error": "YouTube URL is required."
-        }), 400
-
-    if start < 1:
-        return jsonify({
-            "error": "Start video must be at least 1."
-        }), 400
-
-    if end < start:
-        return jsonify({
-            "error": "End video must be greater than or equal to start."
-        }), 400
-
-    # Determine source type again if frontend didn't provide it.
     try:
 
-        info_options = {
-            "quiet": True,
-            "no_warnings": True,
-            "extract_flat": True,
-            "skip_download": True,
+        data = request.get_json(
+            silent=True
+        ) or {}
+
+        url = data.get(
+            "url",
+            ""
+        ).strip()
+
+        quality = str(
+            data.get(
+                "quality",
+                "1080"
+            )
+        )
+
+        start = int(
+            data.get(
+                "start",
+                1
+            )
+        )
+
+        end = int(
+            data.get(
+                "end",
+                1
+            )
+        )
+
+        if not url:
+
+            return jsonify({
+                "error": "YouTube URL is required."
+            }), 400
+
+        # ----------------------------------------------------
+        # GET VIDEO INFO
+        # ----------------------------------------------------
+
+        info = get_youtube_info(
+            url
+        )
+
+        # ----------------------------------------------------
+        # SELECT VIDEOS
+        # ----------------------------------------------------
+
+        if info["type"] == "video":
+
+            videos = info["videos"]
+
+        else:
+
+            all_videos = info["videos"]
+
+            total = len(all_videos)
+
+            if start < 1:
+
+                start = 1
+
+            if end > total:
+
+                end = total
+
+            if start > end:
+
+                return jsonify({
+                    "error": "Invalid playlist range."
+                }), 400
+
+            videos = all_videos[
+                start - 1:end
+            ]
+
+        if not videos:
+
+            return jsonify({
+                "error": "No videos found."
+            }), 400
+
+        # ----------------------------------------------------
+        # CREATE JOB
+        # ----------------------------------------------------
+
+        job_id = uuid.uuid4().hex[:8]
+
+        job_dir = os.path.join(
+            DOWNLOADS_DIR,
+            job_id
+        )
+
+        os.makedirs(
+            job_dir,
+            exist_ok=True
+        )
+
+        # ----------------------------------------------------
+        # JOB OBJECT
+        # ----------------------------------------------------
+
+        job = {
+            "id": job_id,
+
+            "status": "downloading",
+
+            "percentage": 0,
+
+            "current": 0,
+
+            "total": len(videos),
+
+            "currentTitle": "Preparing...",
+
+            "error": None,
+
+            "zip_path": None,
+
+            "job_dir": job_dir,
+
+            "cancel_requested": False,
         }
 
-        with YoutubeDL(info_options) as ydl:
-            info = ydl.extract_info(
-                url,
-                download=False
-            )
+        with jobs_lock:
 
-        if info.get("entries") is not None:
-            source_type = "playlist"
-        else:
-            source_type = "video"
+            jobs[job_id] = job
+
+        # ----------------------------------------------------
+        # START BACKGROUND THREAD
+        # ----------------------------------------------------
+
+        thread = threading.Thread(
+            target=download_worker,
+            args=(
+                job_id,
+                videos,
+                quality
+            ),
+            daemon=True
+        )
+
+        thread.start()
+
+        return jsonify({
+            "jobId": job_id
+        })
+
+    except ValueError:
+
+        return jsonify({
+            "error": "Invalid start or end value."
+        }), 400
 
     except Exception as error:
 
         return jsonify({
             "error": str(error)
-        }), 400
-
-    # --------------------------------------------------------
-    # VIDEO
-    # --------------------------------------------------------
-
-    if source_type == "video":
-
-        start = 1
-        end = 1
-
-    # --------------------------------------------------------
-    # PLAYLIST RANGE VALIDATION
-    # --------------------------------------------------------
-
-    else:
-
-        entries = info.get("entries") or []
-
-        total = len([
-            entry for entry in entries
-            if entry
-        ])
-
-        if total == 0:
-            return jsonify({
-                "error": "Playlist contains no videos."
-            }), 400
-
-        if end > total:
-
-            return jsonify({
-                "error": (
-                    f"Choose a valid range from 1 to {total}."
-                )
-            }), 400
-
-    # --------------------------------------------------------
-    # CREATE JOB
-    # --------------------------------------------------------
-
-    job = create_job()
-
-    set_job(
-        job,
-        total=1 if source_type == "video" else end - start + 1,
-        current=0,
-        currentTitle="Preparing..."
-    )
-
-    # --------------------------------------------------------
-    # BACKGROUND THREAD
-    # --------------------------------------------------------
-
-    thread = threading.Thread(
-        target=download_worker,
-        args=(
-            job,
-            url,
-            start,
-            end,
-            quality,
-            source_type
-        ),
-        daemon=True
-    )
-
-    thread.start()
-
-    return jsonify({
-        "jobId": job["id"]
-    })
+        }), 500
 
 
 # ============================================================
-# STATUS API
+# API: JOB STATUS
 # ============================================================
 
-@app.route("/api/status/<job_id>", methods=["GET"])
+@app.route(
+    "/api/status/<job_id>",
+    methods=["GET"]
+)
 def api_status(job_id):
 
     job = get_job(job_id)
 
     if not job:
+
         return jsonify({
+            "status": "error",
             "error": "Job not found."
         }), 404
 
-    with job["lock"]:
+    return jsonify({
+        "status": job.get(
+            "status",
+            "downloading"
+        ),
 
-        return jsonify({
-            "status": job["status"],
-            "percentage": job["percentage"],
-            "current": job["current"],
-            "total": job["total"],
-            "currentTitle": job["currentTitle"],
-            "error": job["error"]
-        })
+        "percentage": job.get(
+            "percentage",
+            0
+        ),
+
+        "current": job.get(
+            "current",
+            0
+        ),
+
+        "total": job.get(
+            "total",
+            0
+        ),
+
+        "currentTitle": job.get(
+            "currentTitle",
+            "Preparing..."
+        ),
+
+        "error": job.get(
+            "error"
+        )
+    })
 
 
 # ============================================================
-# CANCEL API
+# API: CANCEL DOWNLOAD
 # ============================================================
 
-@app.route("/api/cancel/<job_id>", methods=["POST"])
+@app.route(
+    "/api/cancel/<job_id>",
+    methods=["POST"]
+)
 def api_cancel(job_id):
 
     job = get_job(job_id)
 
     if not job:
+
         return jsonify({
             "error": "Job not found."
         }), 404
 
-    with job["lock"]:
+    # --------------------------------------------------------
+    # ALREADY COMPLETED
+    # --------------------------------------------------------
 
-        if job["status"] in (
-            "completed",
-            "cancelled",
-            "error"
-        ):
-            return jsonify({
-                "status": job["status"]
-            })
+    if job.get("status") == "completed":
 
-        job["cancel_requested"] = True
-        job["status"] = "cancelling"
-        job["currentTitle"] = "Cancelling..."
+        return jsonify({
+            "error": "Download is already completed."
+        }), 400
+
+    # --------------------------------------------------------
+    # ALREADY CANCELLED
+    # --------------------------------------------------------
+
+    if job.get("status") == "cancelled":
+
+        return jsonify({
+            "status": "cancelled"
+        })
+
+    # --------------------------------------------------------
+    # REQUEST CANCELLATION
+    # --------------------------------------------------------
+
+    with jobs_lock:
+
+        if job_id in jobs:
+
+            jobs[job_id][
+                "cancel_requested"
+            ] = True
+
+            jobs[job_id][
+                "currentTitle"
+            ] = "Cancelling..."
 
     return jsonify({
         "status": "cancelling"
@@ -821,29 +1155,40 @@ def api_cancel(job_id):
 
 
 # ============================================================
-# DOWNLOAD ZIP
+# API: DOWNLOAD ZIP
 # ============================================================
 
-@app.route("/api/download/<job_id>", methods=["GET"])
-def download_zip(job_id):
+@app.route(
+    "/api/download/<job_id>",
+    methods=["GET"]
+)
+def api_download_zip(job_id):
 
     job = get_job(job_id)
 
     if not job:
+
         return jsonify({
             "error": "Job not found."
         }), 404
 
-    with job["lock"]:
+    if job.get("status") != "completed":
 
-        if job["status"] != "completed":
-            return jsonify({
-                "error": "Download is not completed yet."
-            }), 400
+        return jsonify({
+            "error": "Download is not complete."
+        }), 400
 
-        zip_path = job.get("zip")
+    zip_path = job.get(
+        "zip_path"
+    )
 
-    if not zip_path or not os.path.exists(zip_path):
+    if not zip_path:
+
+        return jsonify({
+            "error": "ZIP file not found."
+        }), 404
+
+    if not os.path.exists(zip_path):
 
         return jsonify({
             "error": "ZIP file no longer exists."
@@ -852,7 +1197,9 @@ def download_zip(job_id):
     return send_file(
         zip_path,
         as_attachment=True,
-        download_name=os.path.basename(zip_path),
+        download_name=(
+            f"youtube-videos-{job_id}.zip"
+        ),
         mimetype="application/zip"
     )
 
@@ -863,83 +1210,92 @@ def download_zip(job_id):
 
 def cleanup_old_jobs():
 
-    """
-    Remove abandoned job folders and ZIP files
-    older than 6 hours.
+    # This only removes abandoned empty/temporary
+    # job folders when the application starts.
+    #
+    # It does NOT run while a download is active.
 
-    This is only housekeeping.
-    It does NOT run during downloads.
-    """
+    try:
 
-    while True:
+        for name in os.listdir(
+            DOWNLOADS_DIR
+        ):
 
-        try:
+            path = os.path.join(
+                DOWNLOADS_DIR,
+                name
+            )
 
-            now = time.time()
-
-            if not os.path.exists(DOWNLOAD_DIR):
-                time.sleep(3600)
+            # Never touch .gitkeep
+            if name == ".gitkeep":
                 continue
 
-            for name in os.listdir(DOWNLOAD_DIR):
+            # Don't touch ZIP files here
+            if name.endswith(".zip"):
+                continue
 
-                path = os.path.join(
-                    DOWNLOAD_DIR,
-                    name
+            # Only remove directories
+            if not os.path.isdir(path):
+                continue
+
+            # Don't remove active jobs
+            if get_job(name):
+                continue
+
+            try:
+
+                shutil.rmtree(
+                    path,
+                    ignore_errors=True
                 )
 
-                try:
+            except Exception:
+                pass
 
-                    age = now - os.path.getmtime(path)
-
-                    if age > 6 * 60 * 60:
-
-                        if os.path.isdir(path):
-                            shutil.rmtree(
-                                path,
-                                ignore_errors=True
-                            )
-
-                        elif name.endswith(".zip"):
-                            os.remove(path)
-
-                except Exception:
-                    pass
-
-        except Exception:
-            pass
-
-        # Housekeeping every hour.
-        time.sleep(3600)
+    except Exception:
+        pass
 
 
 # ============================================================
-# STARTUP
+# START APPLICATION
 # ============================================================
 
 if __name__ == "__main__":
 
-    cleanup_thread = threading.Thread(
-        target=cleanup_old_jobs,
-        daemon=True
+    cleanup_old_jobs()
+
+    print()
+    print(
+        "=========================================="
     )
-
-    cleanup_thread.start()
-
-    print("")
-    print("==========================================")
-    print("       YouTube Local Downloader")
-    print("==========================================")
-    print("")
-    print("Open: http://localhost:5001")
-    print("")
-    print("Audio: ENABLED")
-    print("Multiple videos: ENABLED")
-    print("Cancellation: ENABLED")
-    print("Fast downloads: ENABLED")
-    print("Terminal request logs: OFF")
-    print("==========================================")
-    print("")
+    print(
+        "        YouTube Local Downloader"
+    )
+    print(
+        "=========================================="
+    )
+    print(
+        "Open: http://localhost:5001"
+    )
+    print(
+        "Audio: ENABLED"
+    )
+    print(
+        "Multiple videos: ENABLED"
+    )
+    print(
+        "Cancellation: ENABLED"
+    )
+    print(
+        "Fast fragments: ENABLED"
+    )
+    print(
+        "Terminal request logs: OFF"
+    )
+    print(
+        "=========================================="
+    )
+    print()
 
     app.run(
         host="127.0.0.1",
