@@ -99,6 +99,95 @@
         </div>
 
 
+        <!-- YOUTUBE COOKIES (OPTIONAL) -->
+
+        <div class="field cookies-field">
+
+            <label for="cookieMode">
+                YouTube Cookies <span class="label-hint">(optional — fixes "Sign in to confirm you’re not a bot")</span>
+            </label>
+
+            <div class="cookies-row">
+
+                <div class="select-wrapper">
+
+                    <select
+                        id="cookieMode"
+                        onchange="onCookieModeChange()"
+                    >
+
+                        <option value="none">
+                            No cookies (Default)
+                        </option>
+
+                        <option value="cookies_file">
+                            cookies.txt file
+                        </option>
+
+                        <option value="chrome">
+                            Browser: Chrome
+                        </option>
+
+                        <option value="safari">
+                            Browser: Safari
+                        </option>
+
+                        <option value="firefox">
+                            Browser: Firefox
+                        </option>
+
+                        <option value="brave">
+                            Browser: Brave
+                        </option>
+
+                        <option value="edge">
+                            Browser: Edge
+                        </option>
+
+                    </select>
+
+                    <span class="select-arrow">
+                        ▼
+                    </span>
+
+                </div>
+
+                <input
+                    id="cookiesFileInput"
+                    type="file"
+                    accept=".txt,text/plain"
+                    class="hidden"
+                    onchange="uploadCookiesFile(this)"
+                >
+
+                <button
+                    id="uploadCookiesBtn"
+                    type="button"
+                    class="secondary-btn hidden"
+                    onclick="document.getElementById('cookiesFileInput').click()"
+                >
+                    Upload cookies.txt
+                </button>
+
+                <button
+                    id="clearCookiesBtn"
+                    type="button"
+                    class="secondary-btn danger-outline hidden"
+                    onclick="clearCookiesFile()"
+                >
+                    Clear
+                </button>
+
+            </div>
+
+            <div
+                id="cookiesHint"
+                class="cookies-hint hidden"
+            ></div>
+
+        </div>
+
+
         <!-- VIDEO INFO -->
 
         <div
@@ -411,15 +500,18 @@
 
         <div class="success-content">
 
-            <div class="success-label">
+            <div
+                id="successLabel"
+                class="success-label"
+            >
                 COMPLETED
             </div>
 
-            <h2>
+            <h2 id="successTitle">
                 Download complete
             </h2>
 
-            <p>
+            <p id="successMessage">
                 Your selected videos have been downloaded
                 with audio and packed into a ZIP file.
             </p>

@@ -9,6 +9,9 @@ import zipfile
 import shutil
 import re
 import logging
+import time
+import copy
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
 # ============================================================
@@ -28,6 +31,22 @@ DOWNLOADS_DIR = os.path.join(
     BASE_DIR,
     "downloads"
 )
+
+COOKIES_FILE = os.path.join(
+    BASE_DIR,
+    "cookies.txt"
+)
+
+ALLOWED_COOKIE_BROWSERS = {
+    "chrome",
+    "safari",
+    "firefox",
+    "brave",
+    "edge",
+    "chromium",
+    "opera",
+    "vivaldi",
+}
 
 os.makedirs(DOWNLOADS_DIR, exist_ok=True)
 
@@ -49,6 +68,12 @@ logging.getLogger("werkzeug").setLevel(logging.ERROR)
 jobs = {}
 
 jobs_lock = threading.Lock()
+cookie_init_lock = threading.Lock()
+
+INFO_CACHE = {}
+INFO_CACHE_LOCK = threading.Lock()
+INFO_CACHE_TTL = 300
+MAX_PARALLEL_VIDEOS = 3
 
 
 # ============================================================
@@ -86,19 +111,185 @@ def safe_filename(name):
 
 
 # ============================================================
+# HELPERS: EXECUTABLES & ERROR FORMATTING
+# ============================================================
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def find_executable(name, extra_dirs=()):
+
+    found = shutil.which(name)
+
+    if found:
+        return found
+
+    search_dirs = [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        os.path.expanduser("~/.deno/bin"),
+        *extra_dirs,
+    ]
+
+    for directory in search_dirs:
+        candidate = os.path.join(directory, name)
+
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+
+    return None
+
+
+def get_js_runtimes():
+
+    runtimes = {}
+
+    deno_path = find_executable("deno")
+    if deno_path:
+        runtimes["deno"] = {"path": deno_path}
+
+    node_path = find_executable("node")
+    if node_path:
+        runtimes["node"] = {"path": node_path}
+
+    if not runtimes:
+        runtimes["deno"] = {}
+
+    return runtimes
+
+
+def clean_error_message(error):
+
+    message = ANSI_ESCAPE_RE.sub("", str(error or "")).strip()
+
+    if message.startswith("ERROR:"):
+        message = message[len("ERROR:"):].strip()
+
+    return message or "Download failed."
+
+
+def is_forbidden_error(error):
+
+    text = clean_error_message(error).lower()
+
+    return "403" in text or "forbidden" in text
+
+
+def is_bot_check_error(error):
+
+    text = clean_error_message(error).lower()
+
+    return (
+        "sign in to confirm" in text
+        or "not a bot" in text
+        or "login_required" in text
+        or "use --cookies" in text
+    )
+
+
+def resolve_cookie_mode(raw_mode):
+
+    mode = str(raw_mode or "none").strip().lower()
+
+    if mode == "cookies_file" or mode in ALLOWED_COOKIE_BROWSERS:
+        return mode
+
+    return "none"
+
+
+def validate_cookie_mode(cookie_mode):
+
+    if cookie_mode == "cookies_file" and not os.path.isfile(COOKIES_FILE):
+        raise ValueError(
+            "No cookies.txt file is saved yet. Upload a cookies.txt file or choose a browser."
+        )
+
+
+def format_user_error(error, cookie_mode="none"):
+
+    message = clean_error_message(error)
+
+    if is_bot_check_error(error):
+        if cookie_mode == "none":
+            return (
+                f"{message} — Choose your browser or upload a cookies.txt file "
+                "under YouTube Cookies above, then try again."
+            )
+
+        return (
+            f"{message} — Try exporting a fresh cookies.txt from an active "
+            "logged-in YouTube session or selecting a different browser."
+        )
+
+    if is_forbidden_error(error):
+        return (
+            f"{message} "
+            "(Try updating yt-dlp in venv if YouTube changed its stream protection.)"
+        )
+
+    return message
+
+
+def list_completed_files(job_dir):
+
+    completed = []
+
+    if not job_dir or not os.path.exists(job_dir):
+        return completed
+
+    for root, _, files in os.walk(job_dir):
+        for filename in files:
+            if (
+                filename.endswith(".part")
+                or filename.endswith(".ytdl")
+                or ".part-Frag" in filename
+            ):
+                continue
+
+            completed.append(os.path.join(root, filename))
+
+    return completed
+
+
+def cleanup_partial_files(job_dir):
+
+    if not job_dir or not os.path.exists(job_dir):
+        return
+
+    for root, _, files in os.walk(job_dir):
+        for filename in files:
+            if (
+                filename.endswith(".part")
+                or filename.endswith(".ytdl")
+                or ".part-Frag" in filename
+            ):
+                try:
+                    os.remove(os.path.join(root, filename))
+                except OSError:
+                    pass
+
+
+# ============================================================
 # YT-DLP COMMON OPTIONS
 # ============================================================
 
-def base_ydl_options():
+def base_ydl_options(cookie_mode="none"):
 
-    return {
-        # Keep terminal clean
+    cookie_mode = resolve_cookie_mode(cookie_mode)
+
+    options = {
+        # Keep terminal clean and omit ANSI escape sequences in errors
         "quiet": True,
         "no_warnings": True,
+        "color": {
+            "stdout": "never",
+            "stderr": "never",
+        },
 
         # Retry
         "retries": 10,
         "fragment_retries": 10,
+        "extractor_retries": 5,
 
         # Continue partial downloads
         "continuedl": True,
@@ -106,17 +297,29 @@ def base_ydl_options():
         # Network timeout
         "socket_timeout": 30,
 
-        # Faster downloading
-        "concurrent_fragment_downloads": 8,
+        # Moderate concurrency to avoid YouTube CDN 403 rate-limiting
+        "concurrent_fragment_downloads": 16,
+        "http_chunk_size": 10485760,
+        "buffersize": 65536,
 
         # Do not overwrite finished files
         "overwrites": False,
 
-        # Use Deno if available for YouTube JS challenges
-        "js_runtimes": {
-            "deno": {}
-        },
+        # Use available JS runtimes and allow updated challenge solver scripts
+        "js_runtimes": get_js_runtimes(),
+        "remote_components": ["ejs:github"],
     }
+
+    if cookie_mode == "cookies_file" and os.path.isfile(COOKIES_FILE):
+        options["cookiefile"] = COOKIES_FILE
+    elif cookie_mode in ALLOWED_COOKIE_BROWSERS:
+        options["cookiesfrombrowser"] = (cookie_mode,)
+
+    ffmpeg_path = find_executable("ffmpeg")
+    if ffmpeg_path:
+        options["ffmpeg_location"] = ffmpeg_path
+
+    return options
 
 
 # ============================================================
@@ -132,9 +335,20 @@ def is_playlist_url(url):
 # GET YOUTUBE INFORMATION
 # ============================================================
 
-def get_youtube_info(url):
+def get_youtube_info(url, cookie_mode="none"):
 
-    options = base_ydl_options()
+    cookie_mode = resolve_cookie_mode(cookie_mode)
+    validate_cookie_mode(cookie_mode)
+
+    cache_key = (url, cookie_mode)
+    now = time.monotonic()
+
+    with INFO_CACHE_LOCK:
+        cached = INFO_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < INFO_CACHE_TTL:
+            return copy.deepcopy(cached[1])
+
+    options = base_ydl_options(cookie_mode)
 
     options.update({
         "skip_download": True,
@@ -142,8 +356,10 @@ def get_youtube_info(url):
         "noplaylist": not is_playlist_url(url),
     })
 
-    with YoutubeDL(options) as ydl:
+    with cookie_init_lock:
+        ydl = YoutubeDL(options)
 
+    with ydl:
         info = ydl.extract_info(
             url,
             download=False
@@ -160,7 +376,7 @@ def get_youtube_info(url):
             "YouTube Video"
         )
 
-        return {
+        result = {
             "type": "video",
             "title": title,
             "total": 1,
@@ -172,6 +388,13 @@ def get_youtube_info(url):
                 }
             ]
         }
+
+        with INFO_CACHE_LOCK:
+            if len(INFO_CACHE) > 50:
+                INFO_CACHE.clear()
+            INFO_CACHE[cache_key] = (time.monotonic(), copy.deepcopy(result))
+
+        return result
 
     # --------------------------------------------------------
     # PLAYLIST
@@ -219,7 +442,7 @@ def get_youtube_info(url):
             "url": video_url
         })
 
-    return {
+    result = {
         "type": "playlist",
         "title": info.get(
             "title",
@@ -228,6 +451,13 @@ def get_youtube_info(url):
         "total": len(videos),
         "videos": videos
     }
+
+    with INFO_CACHE_LOCK:
+        if len(INFO_CACHE) > 50:
+            INFO_CACHE.clear()
+        INFO_CACHE[cache_key] = (time.monotonic(), copy.deepcopy(result))
+
+    return result
 
 
 # ============================================================
@@ -254,6 +484,27 @@ def get_job(job_id):
     with jobs_lock:
 
         return jobs.get(job_id)
+
+
+def update_video_progress(job_id, video_number, total_videos, video_percent, current_title):
+
+    with jobs_lock:
+
+        job = jobs.get(job_id)
+
+        if not job:
+            return
+
+        progress_map = job.setdefault("video_progress", {})
+        progress_map[video_number] = max(0.0, min(100.0, float(video_percent)))
+
+        overall = sum(progress_map.values()) / max(1, total_videos)
+        completed_so_far = job.get("completedCount", 0)
+
+        job["percentage"] = round(min(99.0, overall), 1)
+        job["current"] = max(completed_so_far, len(progress_map))
+        job["total"] = total_videos
+        job["currentTitle"] = current_title
 
 
 # ============================================================
@@ -305,28 +556,9 @@ def make_progress_hook(job_id, video_number, total_videos):
                     total_bytes
                 ) * 100
 
-                video_percent = max(
-                    0,
-                    min(
-                        100,
-                        video_percent
-                    )
-                )
-
-                # Overall percentage
-                overall = (
-                    (
-                        video_number - 1
-                    ) * 100
-                    + video_percent
-                ) / total_videos
-
             else:
 
-                overall = (
-                    (video_number - 1)
-                    * 100
-                ) / total_videos
+                video_percent = 0.0
 
             title = data.get(
                 "info_dict",
@@ -336,22 +568,15 @@ def make_progress_hook(job_id, video_number, total_videos):
                 "Downloading..."
             )
 
-            update_job(
+            update_video_progress(
                 job_id,
-                percentage=round(
-                    overall,
-                    1
-                ),
-                current=video_number,
-                total=total_videos,
-                currentTitle=title
+                video_number,
+                total_videos,
+                video_percent,
+                title
             )
 
         elif status == "finished":
-
-            overall = (
-                video_number * 100
-            ) / total_videos
 
             title = data.get(
                 "info_dict",
@@ -361,18 +586,12 @@ def make_progress_hook(job_id, video_number, total_videos):
                 "Processing..."
             )
 
-            update_job(
+            update_video_progress(
                 job_id,
-                percentage=round(
-                    overall,
-                    1
-                ),
-                current=video_number,
-                total=total_videos,
-                currentTitle=(
-                    "Processing: "
-                    + title
-                )
+                video_number,
+                total_videos,
+                100.0,
+                "Processing: " + title
             )
 
     return progress_hook
@@ -410,7 +629,8 @@ def download_video(
     job_dir,
     quality,
     video_number,
-    total_videos
+    total_videos,
+    cookie_mode="none"
 ):
 
     job = get_job(job_id)
@@ -449,21 +669,22 @@ def download_video(
     # OUTPUT TEMPLATE
     # --------------------------------------------------------
 
+    if total_videos > 1:
+        filename_template = f"{video_number:03d} - %(title)s.%(ext)s"
+    else:
+        filename_template = "%(title)s.%(ext)s"
+
     output_template = os.path.join(
         job_dir,
-        "%(title)s.%(ext)s"
+        filename_template
     )
 
     # --------------------------------------------------------
-    # YT-DLP OPTIONS
+    # YT-DLP OPTIONS & FALLBACKS FOR 403 FORBIDDEN
     # --------------------------------------------------------
 
-    options = base_ydl_options()
-
-    options.update({
-
+    base_options = {
         "format": format_selector,
-
         "outtmpl": output_template,
 
         # Merge video + audio
@@ -477,7 +698,6 @@ def download_video(
                 total_videos
             )
         ],
-
         "postprocessor_hooks": [
             make_postprocessor_hook(
                 job_id
@@ -490,28 +710,74 @@ def download_video(
 
         # Do not remove partial files ourselves.
         "nopart": False,
+    }
 
-        # Faster fragments
-        "concurrent_fragment_downloads": 8,
+    attempt_overrides = [
+        {},
+        {
+            # Retry over IPv4 without cached sigfuncs or concurrent burst
+            "source_address": "0.0.0.0",
+            "cachedir": False,
+            "concurrent_fragment_downloads": 1,
+            "http_chunk_size": None,
+            "continuedl": False,
+        },
+        {
+            # Fallback to alternative YouTube player clients over IPv4
+            "source_address": "0.0.0.0",
+            "cachedir": False,
+            "concurrent_fragment_downloads": 1,
+            "http_chunk_size": None,
+            "continuedl": False,
+            "extractor_args": {
+                "youtube": {
+                    "player_client": ["web_safari", "tv", "web"]
+                }
+            },
+        },
+    ]
 
-        # Better retry behavior
-        "retries": 10,
-        "fragment_retries": 10,
+    last_error = None
 
-        # Don't print progress to terminal
-        "quiet": True,
-        "no_warnings": True,
-    })
+    for attempt_index, overrides in enumerate(attempt_overrides):
 
-    # --------------------------------------------------------
-    # DOWNLOAD
-    # --------------------------------------------------------
+        job = get_job(job_id)
 
-    with YoutubeDL(options) as ydl:
+        if not job:
+            raise DownloadCancelled()
 
-        ydl.download([
-            video_url
-        ])
+        if job.get("cancel_requested"):
+            raise DownloadCancelled("Download cancelled by user.")
+
+        options = base_ydl_options(cookie_mode)
+        options.update(base_options)
+        options.update(overrides)
+
+        try:
+            with cookie_init_lock:
+                ydl = YoutubeDL(options)
+
+            with ydl:
+                ydl.download([video_url])
+            return
+
+        except DownloadCancelled:
+            raise
+
+        except DownloadError as error:
+            last_error = error
+
+            if (
+                is_bot_check_error(error)
+                or not is_forbidden_error(error)
+                or attempt_index == len(attempt_overrides) - 1
+            ):
+                raise
+
+            cleanup_partial_files(job_dir)
+
+    if last_error:
+        raise last_error
 
 
 # ============================================================
@@ -533,39 +799,33 @@ def create_zip(job_id, job_dir):
         except OSError:
             pass
 
+    # Use ZIP_STORED because MP4/WebM media streams are already compressed;
+    # skipping deflate makes multi-GB ZIP creation orders of magnitude faster.
     with zipfile.ZipFile(
         zip_path,
         "w",
-        zipfile.ZIP_DEFLATED
+        zipfile.ZIP_STORED
     ) as zip_file:
 
-        for root, dirs, files in os.walk(
-            job_dir
-        ):
+        used_names = set()
 
-            for filename in files:
+        for file_path in sorted(list_completed_files(job_dir)):
 
-                # Ignore temporary files
-                if filename.endswith(".part"):
-                    continue
+            arcname = os.path.basename(file_path)
 
-                if filename.endswith(".ytdl"):
-                    continue
+            if arcname in used_names:
+                stem, ext = os.path.splitext(arcname)
+                counter = 2
+                while f"{stem} ({counter}){ext}" in used_names:
+                    counter += 1
+                arcname = f"{stem} ({counter}){ext}"
 
-                file_path = os.path.join(
-                    root,
-                    filename
-                )
+            used_names.add(arcname)
 
-                arcname = os.path.relpath(
-                    file_path,
-                    job_dir
-                )
-
-                zip_file.write(
-                    file_path,
-                    arcname
-                )
+            zip_file.write(
+                file_path,
+                arcname
+            )
 
     return zip_path
 
@@ -600,7 +860,8 @@ def delete_job_directory(job_dir):
 def download_worker(
     job_id,
     videos,
-    quality
+    quality,
+    cookie_mode="none"
 ):
 
     job = get_job(job_id)
@@ -613,73 +874,134 @@ def download_worker(
     try:
 
         # ----------------------------------------------------
-        # DOWNLOAD EACH VIDEO
+        # DOWNLOAD VIDEOS (IN PARALLEL FOR PLAYLISTS)
         # ----------------------------------------------------
 
         total_videos = len(videos)
+        failed_videos = []
+        stopped_early_reason = None
+        stop_event = threading.Event()
+        state_lock = threading.Lock()
 
-        for position, video in enumerate(
-            videos,
-            start=1
-        ):
+        def run_one(position, video):
 
-            # -----------------------------------------------
-            # CHECK CANCELLATION BEFORE VIDEO
-            # -----------------------------------------------
+            if stop_event.is_set():
+                return
 
-            job = get_job(job_id)
+            job_snapshot = get_job(job_id)
 
-            if not job:
-                raise DownloadCancelled()
+            if not job_snapshot or job_snapshot.get("cancel_requested"):
+                raise DownloadCancelled("Download cancelled by user.")
 
-            if job.get("cancel_requested"):
+            video_title = video.get(
+                "title",
+                f"Video {position}"
+            )
 
-                raise DownloadCancelled()
+            video_dir = os.path.join(job_dir, f"{position:03d}")
+            os.makedirs(video_dir, exist_ok=True)
 
-            update_job(
+            update_video_progress(
                 job_id,
-                current=position,
-                total=total_videos,
-                currentTitle=video.get(
-                    "title",
-                    f"Video {position}"
+                position,
+                total_videos,
+                0.0,
+                video_title
+            )
+
+            try:
+                download_video(
+                    job_id=job_id,
+                    video_url=video["url"],
+                    job_dir=video_dir,
+                    quality=quality,
+                    video_number=position,
+                    total_videos=total_videos,
+                    cookie_mode=cookie_mode
                 )
-            )
 
-            # -----------------------------------------------
-            # DOWNLOAD
-            # -----------------------------------------------
+                with jobs_lock:
+                    current_job = jobs.get(job_id)
+                    if current_job:
+                        current_job["completedCount"] = (
+                            current_job.get("completedCount", 0) + 1
+                        )
 
-            download_video(
-                job_id=job_id,
-                video_url=video["url"],
-                job_dir=job_dir,
-                quality=quality,
-                video_number=position,
-                total_videos=total_videos
-            )
+            except DownloadCancelled:
+                stop_event.set()
+                raise
 
-            # -----------------------------------------------
-            # CHECK AGAIN AFTER DOWNLOAD
-            # -----------------------------------------------
+            except DownloadError as error:
+                cleanup_partial_files(video_dir)
+
+                error_text = format_user_error(error, cookie_mode)
+
+                with state_lock:
+                    failed_videos.append({
+                        "index": position,
+                        "title": video_title,
+                        "error": error_text,
+                    })
+
+                if is_bot_check_error(error):
+                    with state_lock:
+                        nonlocal stopped_early_reason
+                        if not stopped_early_reason:
+                            stopped_early_reason = error_text
+                    stop_event.set()
+
+        max_workers = max(1, min(MAX_PARALLEL_VIDEOS, total_videos))
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {
+                executor.submit(run_one, position, video): position
+                for position, video in enumerate(videos, start=1)
+            }
+
+            for future in as_completed(futures):
+                exc = future.exception()
+
+                if isinstance(exc, DownloadCancelled):
+                    stop_event.set()
+                    for pending in futures:
+                        pending.cancel()
+                    raise exc
+
+                if stop_event.is_set():
+                    for pending in futures:
+                        pending.cancel()
+
+                if exc is not None:
+                    raise exc
 
             job = get_job(job_id)
 
-            if not job:
+            if not job or job.get("cancel_requested"):
                 raise DownloadCancelled()
 
-            if job.get("cancel_requested"):
-
-                raise DownloadCancelled()
+        failed_videos.sort(key=lambda item: item["index"])
 
         # ----------------------------------------------------
-        # CREATE ZIP
+        # CHECK IF ANY VIDEOS WERE SAVED
+        # ----------------------------------------------------
+
+        completed_files = list_completed_files(job_dir)
+        completed_count = len(completed_files)
+
+        if completed_count == 0:
+            if failed_videos:
+                raise DownloadError(failed_videos[-1]["error"])
+
+            raise DownloadError("No videos could be downloaded.")
+
+        # ----------------------------------------------------
+        # CREATE ZIP WITH ALL DOWNLOADED VIDEOS
         # ----------------------------------------------------
 
         update_job(
             job_id,
             percentage=99,
-            current=total_videos,
+            current=completed_count,
             total=total_videos,
             currentTitle="Creating ZIP..."
         )
@@ -689,6 +1011,23 @@ def download_worker(
             job_dir
         )
 
+        warning_message = None
+
+        if failed_videos:
+            if stopped_early_reason:
+                first_failed = failed_videos[0]
+                warning_message = (
+                    f"Saved {completed_count} of {total_videos} videos into ZIP. "
+                    f"Stopped at video #{first_failed['index']} ({first_failed['title']}): "
+                    f"{stopped_early_reason}"
+                )
+            else:
+                failed_count = len(failed_videos)
+                warning_message = (
+                    f"Saved {completed_count} of {total_videos} videos into ZIP "
+                    f"({failed_count} failed: {failed_videos[0]['error']})."
+                )
+
         # ----------------------------------------------------
         # COMPLETED
         # ----------------------------------------------------
@@ -697,9 +1036,16 @@ def download_worker(
             job_id,
             status="completed",
             percentage=100,
-            current=total_videos,
+            current=completed_count,
             total=total_videos,
-            currentTitle="Download complete",
+            completedCount=completed_count,
+            failedCount=len(failed_videos),
+            warning=warning_message,
+            currentTitle=(
+                "Partial download saved"
+                if warning_message
+                else "Download complete"
+            ),
             zip_path=zip_path
         )
 
@@ -753,7 +1099,7 @@ def download_worker(
         # YT-DLP ERROR
         # ----------------------------------------------------
 
-        error_message = str(error)
+        error_message = format_user_error(error, cookie_mode)
 
         update_job(
             job_id,
@@ -788,7 +1134,7 @@ def download_worker(
         update_job(
             job_id,
             status="error",
-            error=str(error),
+            error=clean_error_message(error),
             currentTitle="Download failed"
         )
 
@@ -823,6 +1169,61 @@ def index():
 
 
 # ============================================================
+# API: COOKIES MANAGEMENT
+# ============================================================
+
+@app.route("/api/cookies", methods=["GET", "POST", "DELETE"])
+def api_cookies():
+
+    if request.method == "GET":
+        return jsonify({
+            "hasCookiesFile": os.path.isfile(COOKIES_FILE)
+        })
+
+    if request.method == "DELETE":
+        if os.path.isfile(COOKIES_FILE):
+            try:
+                os.remove(COOKIES_FILE)
+            except OSError as error:
+                return jsonify({
+                    "error": f"Could not remove cookies file: {error}"
+                }), 500
+
+        return jsonify({"hasCookiesFile": False})
+
+    uploaded = request.files.get("file")
+
+    if not uploaded or not uploaded.filename:
+        return jsonify({
+            "error": "Please select a cookies.txt file."
+        }), 400
+
+    raw_bytes = uploaded.read(5 * 1024 * 1024 + 1)
+
+    if len(raw_bytes) > 5 * 1024 * 1024:
+        return jsonify({
+            "error": "Cookies file is too large (max 5 MB)."
+        }), 400
+
+    try:
+        content = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return jsonify({
+            "error": "cookies.txt must be a UTF-8 plain text file."
+        }), 400
+
+    if not content.strip():
+        return jsonify({
+            "error": "cookies.txt file is empty."
+        }), 400
+
+    with open(COOKIES_FILE, "w", encoding="utf-8") as handle:
+        handle.write(content)
+
+    return jsonify({"hasCookiesFile": True})
+
+
+# ============================================================
 # API: VIDEO / PLAYLIST INFO
 # ============================================================
 
@@ -831,6 +1232,8 @@ def index():
     methods=["POST"]
 )
 def api_info():
+
+    cookie_mode = "none"
 
     try:
 
@@ -842,6 +1245,10 @@ def api_info():
             "url",
             ""
         ).strip()
+
+        cookie_mode = resolve_cookie_mode(
+            data.get("cookieMode")
+        )
 
         if not url:
 
@@ -859,15 +1266,22 @@ def api_info():
             }), 400
 
         info = get_youtube_info(
-            url
+            url,
+            cookie_mode=cookie_mode
         )
 
         return jsonify(info)
 
-    except Exception as error:
+    except ValueError as error:
 
         return jsonify({
             "error": str(error)
+        }), 400
+
+    except Exception as error:
+
+        return jsonify({
+            "error": format_user_error(error, cookie_mode)
         }), 500
 
 
@@ -881,6 +1295,8 @@ def api_info():
 )
 def api_download():
 
+    cookie_mode = "none"
+
     try:
 
         data = request.get_json(
@@ -891,6 +1307,10 @@ def api_download():
             "url",
             ""
         ).strip()
+
+        cookie_mode = resolve_cookie_mode(
+            data.get("cookieMode")
+        )
 
         quality = str(
             data.get(
@@ -924,7 +1344,8 @@ def api_download():
         # ----------------------------------------------------
 
         info = get_youtube_info(
-            url
+            url,
+            cookie_mode=cookie_mode
         )
 
         # ----------------------------------------------------
@@ -1000,6 +1421,14 @@ def api_download():
 
             "error": None,
 
+            "warning": None,
+
+            "completedCount": 0,
+
+            "failedCount": 0,
+
+            "video_progress": {},
+
             "zip_path": None,
 
             "job_dir": job_dir,
@@ -1020,7 +1449,8 @@ def api_download():
             args=(
                 job_id,
                 videos,
-                quality
+                quality,
+                cookie_mode
             ),
             daemon=True
         )
@@ -1028,19 +1458,24 @@ def api_download():
         thread.start()
 
         return jsonify({
-            "jobId": job_id
+            "jobId": job_id,
+            "total": len(videos)
         })
 
-    except ValueError:
+    except ValueError as error:
+
+        message = str(error)
+        if "invalid literal" in message.lower():
+            message = "Invalid start or end value."
 
         return jsonify({
-            "error": "Invalid start or end value."
+            "error": message
         }), 400
 
     except Exception as error:
 
         return jsonify({
-            "error": str(error)
+            "error": format_user_error(error, cookie_mode)
         }), 500
 
 
@@ -1091,6 +1526,20 @@ def api_status(job_id):
 
         "error": job.get(
             "error"
+        ),
+
+        "warning": job.get(
+            "warning"
+        ),
+
+        "completedCount": job.get(
+            "completedCount",
+            0
+        ),
+
+        "failedCount": job.get(
+            "failedCount",
+            0
         )
     })
 

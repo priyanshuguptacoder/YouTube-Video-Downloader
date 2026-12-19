@@ -26,9 +26,9 @@ echo "Creating Python virtual environment..."
 python3 -m venv venv
 
 echo ""
-echo "Installing Python packages..."
+echo "Installing/updating Python packages..."
 ./venv/bin/python -m pip install --upgrade pip
-./venv/bin/python -m pip install -r requirements.txt
+./venv/bin/python -m pip install --upgrade -r requirements.txt
 
 mkdir -p downloads
 

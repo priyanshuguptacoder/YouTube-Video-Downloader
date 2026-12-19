@@ -252,6 +252,56 @@ label {
     gap: 10px;
 }
 
+.cookies-field {
+    margin-top: 16px;
+}
+
+.label-hint {
+    font-weight: 500;
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.cookies-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.cookies-row .select-wrapper {
+    flex: 1;
+}
+
+.secondary-btn {
+    height: 50px;
+    padding: 0 16px;
+    background: #f5f5f7;
+    color: var(--text);
+    border: 1px solid var(--border);
+    white-space: nowrap;
+}
+
+.secondary-btn:hover:not(:disabled) {
+    background: #ebebef;
+}
+
+.danger-outline {
+    color: var(--danger);
+    border-color: #ffd6d3;
+    background: #fff6f5;
+}
+
+.danger-outline:hover:not(:disabled) {
+    background: #ffe8e6;
+}
+
+.cookies-hint {
+    margin-top: 7px;
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.4;
+}
+
 .input-wrapper {
     position: relative;
 

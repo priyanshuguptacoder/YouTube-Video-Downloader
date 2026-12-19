@@ -7,6 +7,152 @@ let sourceType = null;
 let totalVideos = 0;
 
 let isCancelling = false;
+let hasCookiesFile = false;
+
+
+/* =========================================
+   COOKIES
+========================================= */
+
+function getCookieMode() {
+    return $("cookieMode")?.value || "none";
+}
+
+
+function updateCookiesUI() {
+    const mode = getCookieMode();
+    const uploadBtn = $("uploadCookiesBtn");
+    const clearBtn = $("clearCookiesBtn");
+    const hint = $("cookiesHint");
+
+    if (uploadBtn) {
+        uploadBtn.classList.toggle("hidden", mode !== "cookies_file");
+        uploadBtn.textContent = hasCookiesFile
+            ? "Replace cookies.txt"
+            : "Upload cookies.txt";
+    }
+
+    if (clearBtn) {
+        clearBtn.classList.toggle(
+            "hidden",
+            mode !== "cookies_file" || !hasCookiesFile
+        );
+    }
+
+    if (!hint) {
+        return;
+    }
+
+    if (mode === "cookies_file") {
+        hint.textContent = hasCookiesFile
+            ? "Using saved local cookies.txt file."
+            : "Export YouTube cookies as Netscape cookies.txt and upload it here.";
+        hint.classList.remove("hidden");
+    } else if (mode !== "none") {
+        hint.textContent =
+            "Reads YouTube cookies from your local browser profile (macOS may prompt for Keychain/Disk access).";
+        hint.classList.remove("hidden");
+    } else {
+        hint.textContent = "";
+        hint.classList.add("hidden");
+    }
+}
+
+
+function onCookieModeChange() {
+    try {
+        localStorage.setItem("yt_cookie_mode", getCookieMode());
+    } catch (_) {}
+
+    updateCookiesUI();
+}
+
+
+async function loadCookiesStatus() {
+    try {
+        const response = await fetch("/api/cookies", {
+            cache: "no-store"
+        });
+        const data = await response.json();
+        hasCookiesFile = Boolean(data.hasCookiesFile);
+
+        const select = $("cookieMode");
+        let savedMode = null;
+        try {
+            savedMode = localStorage.getItem("yt_cookie_mode");
+        } catch (_) {}
+
+        if (select) {
+            if (savedMode) {
+                select.value = savedMode;
+            } else if (hasCookiesFile) {
+                select.value = "cookies_file";
+            }
+        }
+    } catch (_) {
+        hasCookiesFile = false;
+    }
+
+    updateCookiesUI();
+}
+
+
+async function uploadCookiesFile(input) {
+    hideError();
+
+    const file = input?.files?.[0];
+    if (!file) {
+        return;
+    }
+
+    const formData = new FormData();
+    formData.append("file", file);
+
+    try {
+        const response = await fetch("/api/cookies", {
+            method: "POST",
+            body: formData
+        });
+        const data = await response.json();
+
+        if (!response.ok) {
+            throw new Error(data.error || "Could not upload cookies.txt.");
+        }
+
+        hasCookiesFile = Boolean(data.hasCookiesFile);
+        if ($("cookieMode")) {
+            $("cookieMode").value = "cookies_file";
+            onCookieModeChange();
+        } else {
+            updateCookiesUI();
+        }
+    } catch (error) {
+        showError(error.message || "Could not upload cookies.txt.");
+    } finally {
+        input.value = "";
+    }
+}
+
+
+async function clearCookiesFile() {
+    hideError();
+
+    try {
+        const response = await fetch("/api/cookies", {
+            method: "DELETE"
+        });
+        const data = await response.json();
+
+        if (!response.ok) {
+            throw new Error(data.error || "Could not remove cookies.txt.");
+        }
+
+        hasCookiesFile = Boolean(data.hasCookiesFile);
+        updateCookiesUI();
+    } catch (error) {
+        showError(error.message || "Could not remove cookies.txt.");
+    }
+}
 
 
 /* =========================================
@@ -126,7 +272,8 @@ async function loadInfo() {
             },
 
             body: JSON.stringify({
-                url: url
+                url: url,
+                cookieMode: getCookieMode()
             })
         });
 
@@ -327,7 +474,8 @@ async function startDownload() {
                     url: url,
                     start: start,
                     end: end,
-                    quality: quality
+                    quality: quality,
+                    cookieMode: getCookieMode()
                 })
             }
         );
@@ -376,7 +524,7 @@ async function startDownload() {
          */
         statusTimer = setInterval(
             checkStatus,
-            2000
+            1000
         );
 
 
@@ -522,8 +670,9 @@ async function checkStatus() {
 
 
             if ($("currentTitle")) {
-                $("currentTitle").textContent =
-                    "All videos downloaded";
+                $("currentTitle").textContent = data.warning
+                    ? "Partial download saved"
+                    : "All videos downloaded";
             }
 
 
@@ -538,6 +687,24 @@ async function checkStatus() {
                     .classList.remove("hidden");
             }
 
+
+            if ($("successLabel")) {
+                $("successLabel").textContent = data.warning
+                    ? "PARTIAL DOWNLOAD SAVED"
+                    : "COMPLETED";
+            }
+
+            if ($("successTitle")) {
+                $("successTitle").textContent = data.warning
+                    ? "Partial download saved"
+                    : "Download complete";
+            }
+
+            if ($("successMessage")) {
+                $("successMessage").textContent = data.warning
+                    ? data.warning
+                    : "Your selected videos have been downloaded with audio and packed into a ZIP file.";
+            }
 
             if ($("successCard")) {
                 $("successCard")
@@ -798,6 +965,8 @@ function downloadZip() {
 document.addEventListener(
     "DOMContentLoaded",
     function () {
+
+        loadCookiesStatus();
 
         const urlInput =
             $("url");
